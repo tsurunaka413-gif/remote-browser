@@ -5,7 +5,7 @@
  * - 切断後 GRACE_MS (既定60秒) は同じ token で再接続すれば同じコンテキストに復帰。
  * - 無操作 IDLE_MS (既定10分) で storageState + 開いているURLを保存して枠を解放。
  * - 営業時間ゲート: JST で OPEN_HOUR (既定7) 〜 CLOSE_HOUR (既定23)。
- * - 描画: CDP Page.startScreencast (JPEG) を WebSocket バイナリで配信 (最大 ~10fps)。
+ * - 描画: CDP Page.startScreencast (JPEG) を WebSocket バイナリで配信 (実効 ~6.6fps 上限)。
  * - 履歴: token ごとにサーバー側で保持 (最新100件)。data/db.json に永続化 (メモリ+ファイル)。
  * - 管理: /admin + /api/admin/* (ADMIN_KEY 必須)。サムネイル・キック機能付き。管理は枠を消費しない。
  * - 乱用対策: IPごと接続/枠制限、HTTPレート制限、WSメッセージレート制限、総接続数上限、
@@ -30,8 +30,12 @@ const ADMIN_KEY = process.env.ADMIN_KEY || '';     // 未設定なら管理機�
 const DATA_DIR = process.env.DATA_DIR || path.join(__dirname, 'data');
 const DB_FILE = path.join(DATA_DIR, 'db.json');
 const VIEWPORT = { width: 1280, height: 800 };
-const JPEG_QUALITY = 55;
-const FRAME_MIN_INTERVAL_MS = 100; // ~10fps 上限
+const JPEG_QUALITY = 45;
+// フレーム配信は実効 ~6.6fps 上限。描画サイズも落として、無料枠 (0.1CPU) の
+// JPEG エンコード負荷と転送量を抑える (レイアウト解像度 1280x800 は不変)。
+const FRAME_MAX_W = 1024;
+const FRAME_MAX_H = 640;
+const FRAME_MIN_INTERVAL_MS = 150;
 // 乱用対策パラメータ
 const QUEUE_MAX = Number(process.env.QUEUE_MAX || 20);
 const WS_TOTAL_MAX = Number(process.env.WS_TOTAL_MAX || 24);
@@ -147,7 +151,7 @@ async function admit(token, ws, meta = {}) {
     token, context, page, ws, cdp: null, ip: meta.ip || '', label: meta.label || '',
     admin: Boolean(meta.admin),
     connectedAt: Date.now(), lastActivity: Date.now(), graceTimer: null,
-    lastFrameSent: 0, lastThumbAt: 0, lastThumb: null, msgWindow: [],
+    lastFrameSent: 0, lastThumbAt: 0, lastThumb: null, msgWindow: [], ackTimer: null,
   };
   sessions.set(token, session);
 
@@ -177,18 +181,28 @@ async function startScreencast(session) {
   const cdp = await session.context.newCDPSession(session.page);
   session.cdp = cdp;
   await cdp.send('Page.enable');
-  cdp.on('Page.screencastFrame', async ({ data, sessionId }) => {
-    try { await cdp.send('Page.screencastFrameAck', { sessionId }); } catch { /* ignore */ }
+  cdp.on('Page.screencastFrame', ({ data, sessionId }) => {
     const now = Date.now();
     if (now - session.lastThumbAt >= 1000) { session.lastThumbAt = now; session.lastThumb = data; } // 管理用 ~1fps
-    if (now - session.lastFrameSent < FRAME_MIN_INTERVAL_MS) return;
-    session.lastFrameSent = now;
-    if (session.ws && session.ws.readyState === 1) {
-      try { session.ws.send(Buffer.from(data, 'base64'), { binary: true }); } catch { /* ignore */ }
+    // ack を返すまで Chromium は次のフレームを作らない。間引きしたフレームを即 ack すると
+    // 「捨てるフレームのエンコード」で無料枠の CPU を食い潰すので、配信間隔が空くまで ack を遅らせる。
+    const wait = session.lastFrameSent + FRAME_MIN_INTERVAL_MS - now;
+    const deliver = () => {
+      session.ackTimer = null;
+      session.lastFrameSent = Date.now();
+      if (session.ws && session.ws.readyState === 1) {
+        try { session.ws.send(Buffer.from(data, 'base64'), { binary: true }); } catch { /* ignore */ }
+      }
+      cdp.send('Page.screencastFrameAck', { sessionId }).catch(() => {});
+    };
+    if (wait <= 0) deliver();
+    else {
+      if (session.ackTimer) clearTimeout(session.ackTimer);
+      session.ackTimer = setTimeout(deliver, wait);
     }
   });
   await cdp.send('Page.startScreencast', {
-    format: 'jpeg', quality: JPEG_QUALITY, maxWidth: VIEWPORT.width, maxHeight: VIEWPORT.height, everyNthFrame: 1,
+    format: 'jpeg', quality: JPEG_QUALITY, maxWidth: FRAME_MAX_W, maxHeight: FRAME_MAX_H, everyNthFrame: 1,
   });
 }
 
@@ -199,6 +213,7 @@ async function saveAndClose(session, reason) {
     savedStates.set(session.token, { storageState, urls, savedAt: Date.now(), reason });
   } catch { /* ignore */ }
   if (session.graceTimer) { clearTimeout(session.graceTimer); session.graceTimer = null; }
+  if (session.ackTimer) { clearTimeout(session.ackTimer); session.ackTimer = null; }
   try { await session.context.close(); } catch { /* ignore */ }
   session.context = null; session.page = null; session.cdp = null;
   sessions.delete(session.token);

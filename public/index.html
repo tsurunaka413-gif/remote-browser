@@ -184,22 +184,37 @@
     const src = e.touches ? e.touches[0] : e;
     return { x: (src.clientX - r.left - ox) / scale, y: (src.clientY - r.top - oy) / scale };
   }
-  let lastTouchY = null;
+  let lastTouchY = null, touchStartY = null, touchScrolled = false, pendingDy = 0, lastWheelAt = 0;
   const stage = $('stage');
   stage.addEventListener('mousedown', (e) => { const p = toView(e); send({ type: 'mouse', event: 'mousePressed', x: p.x, y: p.y, button: 'left', clickCount: e.detail || 1 }); });
   stage.addEventListener('mouseup', (e) => { const p = toView(e); send({ type: 'mouse', event: 'mouseReleased', x: p.x, y: p.y, button: 'left', clickCount: 1 }); });
   stage.addEventListener('wheel', (e) => { e.preventDefault(); const p = toView(e); send({ type: 'mouse', event: 'mouseWheel', x: p.x, y: p.y, deltaX: e.deltaX, deltaY: e.deltaY }); }, { passive: false });
-  stage.addEventListener('touchstart', (e) => { lastTouchY = e.touches[0].clientY; }, { passive: true });
+  stage.addEventListener('touchstart', (e) => { lastTouchY = touchStartY = e.touches[0].clientY; touchScrolled = false; pendingDy = 0; }, { passive: true });
+  stage.addEventListener('touchmove', (e) => {
+    // 指の動きにその場で追従してスクロールする (離した時にまとめて飛ぶ旧方式は「重い」体感の主因)
+    const t = e.touches[0];
+    if (lastTouchY === null) return;
+    pendingDy += lastTouchY - t.clientY;
+    lastTouchY = t.clientY;
+    if (touchStartY !== null && Math.abs(touchStartY - t.clientY) > 24) touchScrolled = true;
+    const now = Date.now();
+    if (touchScrolled && pendingDy !== 0 && now - lastWheelAt >= 50) {
+      lastWheelAt = now;
+      const p = toView(e);
+      send({ type: 'mouse', event: 'mouseWheel', x: p.x, y: p.y, deltaX: 0, deltaY: Math.round(pendingDy * 2.5) });
+      pendingDy = 0;
+    }
+  }, { passive: true });
   stage.addEventListener('touchend', (e) => {
     const t = e.changedTouches[0];
-    const dy = lastTouchY !== null ? lastTouchY - t.clientY : 0;
     const p = toView({ touches: [t] });
-    if (Math.abs(dy) > 24) send({ type: 'mouse', event: 'mouseWheel', x: p.x, y: p.y, deltaX: 0, deltaY: dy * 3 });
-    else {
+    if (touchScrolled) {
+      if (pendingDy !== 0) { send({ type: 'mouse', event: 'mouseWheel', x: p.x, y: p.y, deltaX: 0, deltaY: Math.round(pendingDy * 2.5) }); pendingDy = 0; }
+    } else {
       send({ type: 'mouse', event: 'mousePressed', x: p.x, y: p.y, button: 'left', clickCount: 1 });
       send({ type: 'mouse', event: 'mouseReleased', x: p.x, y: p.y, button: 'left', clickCount: 1 });
     }
-    lastTouchY = null;
+    lastTouchY = touchStartY = null; touchScrolled = false;
   }, { passive: true });
 
   // ---- キーボード ----
