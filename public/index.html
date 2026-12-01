@@ -1,0 +1,224 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>リモートブラウザ</title>
+<style>
+  * { box-sizing: border-box; }
+  body { margin:0; font-family:-apple-system,"Hiragino Sans",sans-serif; background:#111; color:#eee; height:100dvh; display:flex; flex-direction:column; }
+  header { display:flex; gap:6px; align-items:center; padding:8px; background:#1e1e1e; }
+  header button { font-size:17px; padding:6px 10px; border-radius:8px; border:1px solid #444; background:#2c2c2c; color:#eee; }
+  header button:active { background:#444; }
+  #url { flex:1; font-size:16px; padding:8px 10px; border-radius:8px; border:1px solid #444; background:#000; color:#fff; min-width:0; }
+  #status { padding:6px 10px; font-size:13px; background:#181818; color:#bbb; min-height:20px; }
+  #status b { color:#ffd76a; }
+  #stage { flex:1; position:relative; background:#000; overflow:hidden; touch-action:none; }
+  #screen { width:100%; height:100%; object-fit:contain; display:block; }
+  #overlay { position:absolute; inset:0; display:none; align-items:center; justify-content:center; text-align:center; padding:24px; background:rgba(0,0,0,.82); font-size:17px; line-height:1.7; z-index:2; }
+  #kb { position:absolute; left:-9999px; top:0; opacity:0; }
+  .row { display:flex; gap:6px; padding:6px 8px; background:#1e1e1e; }
+  .row button { flex:1; font-size:14px; padding:7px; border-radius:8px; border:1px solid #444; background:#2c2c2c; color:#eee; }
+  details#historyPanel { background:#181818; border-top:1px solid #333; max-height:38dvh; overflow:auto; }
+  details#historyPanel summary { padding:8px 10px; font-size:14px; cursor:pointer; }
+  #historyList { list-style:none; margin:0; padding:0 6px 8px; }
+  #historyList li { padding:7px 8px; border-bottom:1px solid #2a2a2a; font-size:13px; cursor:pointer; word-break:break-all; }
+  #historyList li small { color:#888; display:block; }
+  #historyList li:active { background:#2c2c2c; }
+</style>
+</head>
+<body>
+<header>
+  <button id="back" title="戻る">‹</button>
+  <button id="forward" title="進む">›</button>
+  <button id="reload" title="再読み込み">⟳</button>
+  <input id="url" type="url" inputmode="url" autocomplete="off" placeholder="URL または検索語句">
+  <button id="go">開く</button>
+</header>
+<div id="status">接続中…</div>
+<div id="stage">
+  <img id="screen" alt="リモートブラウザ画面" draggable="false">
+  <div id="overlay"></div>
+  <textarea id="kb" rows="1"></textarea>
+</div>
+<details id="historyPanel">
+  <summary>履歴 (この端末のみ)</summary>
+  <ul id="historyList"><li><small>まだ履歴がありません</small></li></ul>
+</details>
+<div class="row">
+  <button id="kbBtn">⌨ キーボード</button>
+  <button id="proxyBtn">軽量モードで開く</button>
+  <button id="reconnectBtn">再接続</button>
+  <button id="adminUseBtn">管理者として使う</button>
+</div>
+
+<script>
+(() => {
+  const $ = (id) => document.getElementById(id);
+  const statusEl = $('status'), overlay = $('overlay'), img = $('screen');
+  // 端末ごとのセッションtoken (この端末のコンテキストと履歴を識別する)
+  let token = localStorage.getItem('rb_token');
+  if (!token) {
+    token = [...crypto.getRandomValues(new Uint8Array(16))].map(b => b.toString(16).padStart(2, '0')).join('');
+    localStorage.setItem('rb_token', token);
+  }
+  const ua = navigator.userAgent;
+  const label = (/iPad/.test(ua) ? 'iPad' : /iPhone/.test(ua) ? 'iPhone' : /Android/.test(ua) ? 'Android' : /Macintosh/.test(ua) ? 'Mac' : /Windows/.test(ua) ? 'Windows' : '端末')
+    + ' / ' + (/CriOS|Chrome/.test(ua) ? 'Chrome' : /Safari/.test(ua) ? 'Safari' : 'ブラウザ');
+  let ws = null, admitted = false, objectUrl = null, pingTimer = null, kicked = false;
+
+  function setStatus(html) { statusEl.innerHTML = html; }
+  function showOverlay(html) { overlay.innerHTML = html; overlay.style.display = 'flex'; }
+  function hideOverlay() { overlay.style.display = 'none'; }
+  const esc = (s) => String(s || '').replace(/[&<>"]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
+
+  function renderHistory(entries) {
+    const ul = $('historyList');
+    if (!entries || !entries.length) { ul.innerHTML = '<li><small>まだ履歴がありません</small></li>'; return; }
+    ul.innerHTML = [...entries].reverse().map((e) =>
+      `<li data-url="${esc(e.url)}">${esc(e.title || e.url)}<small>${esc(e.url)} ・ ${new Date(e.ts).toLocaleString('ja-JP')}</small></li>`).join('');
+    ul.querySelectorAll('li[data-url]').forEach((li) => li.onclick = () => { $('url').value = li.dataset.url; navigate(); });
+  }
+
+  async function checkHours() {
+    if (sessionStorage.getItem('rb_admin_key')) return true; // 管理者は時間外でも使える
+    try {
+      const s = await (await fetch('/api/status')).json();
+      if (!s.open) {
+        showOverlay(`ただいま営業時間外です。<br>利用できるのは <b>${s.openHour}:00 〜 ${s.closeHour}:00</b> (日本時間) です。<br>時間内にまた開いてください。`);
+        setStatus('営業時間外です');
+        return false;
+      }
+    } catch { /* WS側の判定に任せる */ }
+    return true;
+  }
+
+  async function connect() {
+    if (!(await checkHours())) return;
+    const proto = location.protocol === 'https:' ? 'wss:' : 'ws:';
+    const code = sessionStorage.getItem('rb_code') || '';
+    const adminKey = sessionStorage.getItem('rb_admin_key') || '';
+    ws = new WebSocket(`${proto}//${location.host}/ws?token=${encodeURIComponent(token)}&code=${encodeURIComponent(code)}&label=${encodeURIComponent(label)}&adminKey=${encodeURIComponent(adminKey)}`);
+    ws.binaryType = 'blob';
+    admitted = false; kicked = false;
+
+    ws.onmessage = async (ev) => {
+      if (ev.data instanceof Blob) {
+        if (objectUrl) URL.revokeObjectURL(objectUrl);
+        objectUrl = URL.createObjectURL(ev.data);
+        img.src = objectUrl;
+        return;
+      }
+      const msg = JSON.parse(ev.data);
+      if (msg.type === 'queue_ping') { // サーバーからの生存確認に応答
+        try { ws.send(JSON.stringify({ type: 'queue_pong' })); } catch { /* ignore */ }
+      } else if (msg.type === 'queued') {
+        showOverlay(`ただいま満員です (同時 ${msg.max} 台まで)。<br>あなたは <b>${msg.position} 番目</b> の順番待ちです。<br>空きが出たら自動でつながります。この画面を開いたままお待ちください。`);
+        setStatus(`順番待ち: <b>${msg.position} 番目</b>`);
+      } else if (msg.type === 'admitted') {
+        admitted = true; hideOverlay();
+        setStatus(msg.resumed ? '再開しました' : '接続しました');
+        if (msg.url) $('url').value = msg.url;
+      } else if (msg.type === 'history') {
+        renderHistory(msg.entries); // 自分の端末の履歴だけが届く
+      } else if (msg.type === 'url') {
+        $('url').value = msg.url; if (msg.title) setStatus(msg.title);
+      } else if (msg.type === 'closed') {
+        showOverlay(`ただいま営業時間外です。<br>利用できるのは <b>${msg.openHour}:00 〜 ${msg.closeHour}:00</b> (日本時間) です。`);
+        setStatus('営業時間外です');
+      } else if (msg.type === 'kicked') {
+        kicked = true; admitted = false;
+        showOverlay(`${esc(msg.message)}<br><button onclick="location.reload()" style="font-size:16px;padding:8px 18px;margin-top:10px;">再接続する</button>`);
+        setStatus('管理者に切断されました');
+      } else if (msg.type === 'idle_timeout') {
+        showOverlay(msg.message + '<br><button onclick="location.reload()" style="font-size:16px;padding:8px 18px;margin-top:10px;">再接続する</button>');
+        setStatus('無操作のため解放されました');
+      } else if (msg.type === 'error') {
+        if (/アクセスコード/.test(msg.message) && !sessionStorage.getItem('rb_code_tried')) {
+          sessionStorage.setItem('rb_code_tried', '1');
+          const c = prompt('アクセスコードを入力してください');
+          if (c) { sessionStorage.setItem('rb_code', c); location.reload(); return; }
+        }
+        showOverlay('エラー: ' + esc(msg.message));
+        setStatus('エラー');
+      }
+    };
+    ws.onclose = () => {
+      clearInterval(pingTimer);
+      if (!admitted || kicked) return;
+      setStatus('切断されました。再接続を試みます… (60秒以内なら同じ画面に復帰できます)');
+      setTimeout(connect, 3000);
+    };
+    clearInterval(pingTimer);
+    pingTimer = setInterval(() => { if (ws.readyState === 1) ws.send(JSON.stringify({ type: 'ping' })); }, 25000);
+  }
+
+  function send(obj) { if (ws && ws.readyState === 1 && admitted) ws.send(JSON.stringify(obj)); }
+  function navigate() { send({ type: 'navigate', url: $('url').value }); $('url').blur(); }
+  $('go').onclick = navigate;
+  $('url').addEventListener('keydown', (e) => { if (e.key === 'Enter') navigate(); });
+  $('back').onclick = () => send({ type: 'back' });
+  $('forward').onclick = () => send({ type: 'forward' });
+  $('reload').onclick = () => send({ type: 'reload' });
+  $('reconnectBtn').onclick = () => location.reload();
+  $('proxyBtn').onclick = () => {
+    const u = $('url').value.trim(); if (!u) return;
+    const ak = sessionStorage.getItem('rb_admin_key');
+    location.href = '/proxy?url=' + encodeURIComponent(/^https?:\/\//i.test(u) ? u : 'https://' + u) + (ak ? '&ak=' + encodeURIComponent(ak) : '');
+  };
+  $('adminUseBtn').onclick = () => {
+    const cur = sessionStorage.getItem('rb_admin_key');
+    if (cur && !confirm('管理者モードは設定済みです。解除しますか？（変更する場合は一度解除してから再設定してください）')) return;
+    if (cur) { sessionStorage.removeItem('rb_admin_key'); location.reload(); return; }
+    const k = prompt('管理キーを入力してください（時間外でも使えるようになります）');
+    if (k) { sessionStorage.setItem('rb_admin_key', k); location.reload(); }
+  };
+  if (sessionStorage.getItem('rb_admin_key')) $('adminUseBtn').textContent = '管理者モード中（解除）';
+
+  // ---- 画面への入力 (表示座標 → 実画面1280x800座標) ----
+  const VW = 1280, VH = 800;
+  function toView(e) {
+    const r = img.getBoundingClientRect();
+    const scale = Math.min(r.width / VW, r.height / VH);
+    const ox = (r.width - VW * scale) / 2, oy = (r.height - VH * scale) / 2;
+    const src = e.touches ? e.touches[0] : e;
+    return { x: (src.clientX - r.left - ox) / scale, y: (src.clientY - r.top - oy) / scale };
+  }
+  let lastTouchY = null;
+  const stage = $('stage');
+  stage.addEventListener('mousedown', (e) => { const p = toView(e); send({ type: 'mouse', event: 'mousePressed', x: p.x, y: p.y, button: 'left', clickCount: e.detail || 1 }); });
+  stage.addEventListener('mouseup', (e) => { const p = toView(e); send({ type: 'mouse', event: 'mouseReleased', x: p.x, y: p.y, button: 'left', clickCount: 1 }); });
+  stage.addEventListener('wheel', (e) => { e.preventDefault(); const p = toView(e); send({ type: 'mouse', event: 'mouseWheel', x: p.x, y: p.y, deltaX: e.deltaX, deltaY: e.deltaY }); }, { passive: false });
+  stage.addEventListener('touchstart', (e) => { lastTouchY = e.touches[0].clientY; }, { passive: true });
+  stage.addEventListener('touchend', (e) => {
+    const t = e.changedTouches[0];
+    const dy = lastTouchY !== null ? lastTouchY - t.clientY : 0;
+    const p = toView({ touches: [t] });
+    if (Math.abs(dy) > 24) send({ type: 'mouse', event: 'mouseWheel', x: p.x, y: p.y, deltaX: 0, deltaY: dy * 3 });
+    else {
+      send({ type: 'mouse', event: 'mousePressed', x: p.x, y: p.y, button: 'left', clickCount: 1 });
+      send({ type: 'mouse', event: 'mouseReleased', x: p.x, y: p.y, button: 'left', clickCount: 1 });
+    }
+    lastTouchY = null;
+  }, { passive: true });
+
+  // ---- キーボード ----
+  document.addEventListener('keydown', (e) => {
+    if (e.target === $('url') || e.target === $('kb')) return;
+    if (e.key.length === 1) send({ type: 'text', text: e.key });
+    else send({ type: 'key', event: 'keyDown', key: e.key, code: e.code, keyCode: e.keyCode });
+  });
+  $('kbBtn').onclick = () => { const kb = $('kb'); kb.value = ''; kb.focus(); };
+  $('kb').addEventListener('input', (e) => {
+    if (e.target.value) { send({ type: 'text', text: e.target.value }); e.target.value = ''; }
+  });
+  $('kb').addEventListener('keydown', (e) => {
+    if (e.key === 'Backspace') send({ type: 'key', event: 'keyDown', key: 'Backspace', code: 'Backspace', keyCode: 8 });
+    if (e.key === 'Enter') send({ type: 'key', event: 'keyDown', key: 'Enter', code: 'Enter', keyCode: 13 });
+  });
+
+  connect();
+})();
+</script>
+</body>
+</html>

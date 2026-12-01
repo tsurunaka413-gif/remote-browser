@@ -1,0 +1,96 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>管理画面 | リモートブラウザ</title>
+<style>
+  * { box-sizing: border-box; }
+  body { margin:0; font-family:-apple-system,"Hiragino Sans",sans-serif; background:#141414; color:#eee; padding:14px; }
+  h1 { font-size:19px; margin:4px 0 10px; }
+  h2 { font-size:16px; margin:18px 0 8px; }
+  input, button { font-size:15px; padding:8px 10px; border-radius:8px; border:1px solid #444; background:#222; color:#eee; }
+  button { cursor:pointer; } button:active { background:#444; }
+  .kick { background:#5a1f1f; border-color:#8a3434; }
+  #login { display:flex; gap:8px; flex-wrap:wrap; }
+  #login input { flex:1; min-width:200px; }
+  .grid { display:grid; grid-template-columns:repeat(auto-fill,minmax(280px,1fr)); gap:12px; }
+  .card { background:#1e1e1e; border:1px solid #333; border-radius:12px; padding:10px; }
+  .card img { width:100%; aspect-ratio:1280/800; object-fit:cover; background:#000; border-radius:8px; }
+  .meta { font-size:12.5px; color:#bbb; line-height:1.6; word-break:break-all; }
+  .meta b { color:#fff; }
+  table { width:100%; border-collapse:collapse; font-size:13px; }
+  td, th { border-bottom:1px solid #333; padding:6px 4px; text-align:left; word-break:break-all; }
+  #msg { color:#ffd76a; font-size:13px; min-height:18px; margin-top:6px; }
+</style>
+</head>
+<body>
+<h1>リモートブラウザ 管理画面</h1>
+<div id="login">
+  <input id="key" type="password" placeholder="管理キー (ADMIN_KEY)" autocomplete="off">
+  <button id="connect">接続</button>
+</div>
+<div id="msg"></div>
+<div id="main" style="display:none">
+  <div id="summary" class="meta"></div>
+  <h2>使用中の枠</h2>
+  <div id="slots" class="grid"></div>
+  <h2>順番待ち</h2>
+  <div id="queueWrap"></div>
+</div>
+
+<script>
+(() => {
+  const $ = (id) => document.getElementById(id);
+  let timer = null;
+  const fmt = (ts) => ts ? new Date(ts).toLocaleTimeString('ja-JP') : '-';
+  const esc = (s) => String(s || '').replace(/[&<>"]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
+
+  async function api(pathName, opts = {}) {
+    const key = sessionStorage.getItem('rb_admin_key') || '';
+    const r = await fetch(pathName, { ...opts, headers: { 'x-admin-key': key, 'content-type': 'application/json', ...(opts.headers || {}) } });
+    if (r.status === 401) throw new Error('管理キーが違います');
+    if (r.status === 503) throw new Error('管理機能が無効です (サーバーの ADMIN_KEY 未設定)');
+    return r.json();
+  }
+
+  async function refresh() {
+    try {
+      const s = await api('/api/admin/state');
+      $('main').style.display = 'block'; $('msg').textContent = '';
+      $('summary').innerHTML =
+        `状態: <b>${s.open ? '営業中' : '営業時間外'}</b> (${s.openHour}:00-${s.closeHour}:00 JST) ／ 使用中 <b>${s.active.length}/${s.max}</b> ／ 順番待ち <b>${s.queue.length}</b> ／ WS接続 ${s.wsTotal}`;
+      $('slots').innerHTML = s.active.length ? s.active.map((a) => `
+        <div class="card">
+          ${a.thumb ? `<img src="${a.thumb}" alt="サムネイル">` : '<img alt="サムネイルなし">'}
+          <div class="meta">
+            ID <b>${esc(a.shortId)}</b> ${esc(a.label)}<br>
+            <b>${esc(a.title || '(タイトルなし)')}</b><br>${esc(a.url)}<br>
+            接続 ${fmt(a.connectedAt)} ／ 最終操作 ${fmt(a.lastActivity)} (${a.idleSec}秒前) ／ 履歴 ${a.historyCount}件
+          </div>
+          <button class="kick" data-kick="${esc(a.token)}">強制キック</button>
+        </div>`).join('') : '<div class="meta">使用中の枠はありません</div>';
+      $('queueWrap').innerHTML = s.queue.length ? `<table><tr><th>#</th><th>ID</th><th>端末</th><th>接続時刻</th><th></th></tr>${
+        s.queue.map((q) => `<tr><td>${q.position}</td><td>${esc(q.shortId)}</td><td>${esc(q.label)}</td><td>${fmt(q.joinedAt)}</td><td><button class="kick" data-kick="${esc(q.token)}">除去</button></td></tr>`).join('')
+      }</table>` : '<div class="meta">順番待ちはいません</div>';
+      document.querySelectorAll('[data-kick]').forEach((b) => b.onclick = () => kick(b.dataset.kick));
+    } catch (e) {
+      $('msg').textContent = e.message;
+    }
+  }
+
+  async function kick(token) {
+    if (!confirm('このセッションを切断しますか？ (状態は保存されます)')) return;
+    try { await api('/api/admin/kick', { method: 'POST', body: JSON.stringify({ token }) }); $('msg').textContent = 'キックしました'; refresh(); }
+    catch (e) { $('msg').textContent = e.message; }
+  }
+
+  $('connect').onclick = () => {
+    sessionStorage.setItem('rb_admin_key', $('key').value);
+    clearInterval(timer); refresh(); timer = setInterval(refresh, 3000);
+  };
+  if (sessionStorage.getItem('rb_admin_key')) { $('key').value = sessionStorage.getItem('rb_admin_key'); $('connect').click(); }
+})();
+</script>
+</body>
+</html>
