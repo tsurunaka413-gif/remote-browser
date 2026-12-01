@@ -36,6 +36,7 @@
   <button id="go">開く</button>
 </header>
 <div id="status">接続中…</div>
+<div id="timer" style="display:none;font-size:12px;color:#888;padding:2px 10px;background:#111;"></div>
 <div id="stage">
   <img id="screen" alt="リモートブラウザ画面" draggable="false">
   <div id="overlay"></div>
@@ -68,6 +69,27 @@
   let ws = null, admitted = false, objectUrl = null, pingTimer = null, kicked = false;
 
   function setStatus(html) { statusEl.innerHTML = html; }
+  // ---- 残り利用時間カウントダウン (1人あたり固定時間) ----
+  let countdownTimer = null;
+  function stopCountdown() {
+    if (countdownTimer) { clearInterval(countdownTimer); countdownTimer = null; }
+    $('timer').style.display = 'none';
+  }
+  function startCountdown(expiresAt) {
+    stopCountdown();
+    if (!expiresAt) return;
+    const el = $('timer');
+    el.style.display = 'block';
+    const tick = () => {
+      const left = Math.max(0, Math.round((expiresAt - Date.now()) / 1000));
+      const m = Math.floor(left / 60), s = String(left % 60).padStart(2, '0');
+      el.textContent = `残り利用時間 ${m}:${s}`;
+      el.style.color = left <= 60 ? '#ff6666' : '#888';
+      if (left <= 0) stopCountdown();
+    };
+    tick();
+    countdownTimer = setInterval(tick, 1000);
+  }
   function showOverlay(html) { overlay.innerHTML = html; overlay.style.display = 'flex'; }
   function hideOverlay() { overlay.style.display = 'none'; }
   const esc = (s) => String(s || '').replace(/[&<>"]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
@@ -119,6 +141,13 @@
         admitted = true; hideOverlay();
         setStatus(msg.resumed ? '再開しました' : '接続しました');
         if (msg.url) $('url').value = msg.url;
+        startCountdown(msg.expiresAt || null);
+      } else if (msg.type === 'warn') {
+        setStatus('⚠ ' + esc(msg.message || 'あと1分で利用時間が終わります'));
+      } else if (msg.type === 'expired') {
+        admitted = false; kicked = true; stopCountdown();
+        showOverlay(`${esc(msg.message)}<br><button onclick="location.reload()" style="font-size:16px;padding:8px 18px;margin-top:10px;">再接続する</button>`);
+        setStatus('利用時間が終わりました');
       } else if (msg.type === 'history') {
         renderHistory(msg.entries); // 自分の端末の履歴だけが届く
       } else if (msg.type === 'url') {

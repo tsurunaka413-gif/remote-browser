@@ -12,6 +12,8 @@ services:
         value: "23"       # 営業終了 (JST) — 23:00〜7:00 は閉鎖
       - key: MAX_CONTEXTS
         value: "3"        # 同時アクティブ数 (4人目以降は順番待ち)
+      - key: SESSION_MINUTES
+        value: "10"       # 1人あたりの固定利用時間 (分)。過ぎたら状態保存して次に回す
       - key: ADMIN_KEY
         sync: false       # 管理画面 (/admin) のキー。Render の画面で自分で決めて入力する
       # - key: ACCESS_CODE  # 任意: 利用者全員に配る合言葉。公開URLの主な乱用対策

@@ -25,6 +25,8 @@ const CLOSE_HOUR = Number(process.env.CLOSE_HOUR ?? 23);
 const MAX_CONTEXTS = Number(process.env.MAX_CONTEXTS || 3);
 const GRACE_MS = Number(process.env.GRACE_MS || 60_000);
 const IDLE_MS = Number(process.env.IDLE_MS || 10 * 60_000);
+const SESSION_MINUTES = Number(process.env.SESSION_MINUTES || 10); // 1人あたりの固定利用時間 (分)。0で無制限、管理者は対象外
+const SESSION_MS = SESSION_MINUTES * 60_000;
 const ACCESS_CODE = process.env.ACCESS_CODE || ''; // 任意: 公開URLの主な乱用ゲート
 const ADMIN_KEY = process.env.ADMIN_KEY || '';     // 未設定なら管理機能は無効
 const DATA_DIR = process.env.DATA_DIR || path.join(__dirname, 'data');
@@ -152,8 +154,18 @@ async function admit(token, ws, meta = {}) {
     admin: Boolean(meta.admin),
     connectedAt: Date.now(), lastActivity: Date.now(), graceTimer: null,
     lastFrameSent: 0, lastThumbAt: 0, lastThumb: null, msgWindow: [], ackTimer: null,
+    expiresAt: 0, expireTimer: null, warnTimer: null,
   };
   sessions.set(token, session);
+  if (!session.admin && SESSION_MS > 0) {
+    session.expiresAt = Date.now() + SESSION_MS;
+    if (SESSION_MS > 60_000) {
+      session.warnTimer = setTimeout(() => {
+        send(session.ws, { type: 'warn', secondsLeft: 60, message: `あと1分で利用時間 (${SESSION_MINUTES}分) が終わります` });
+      }, SESSION_MS - 60_000);
+    }
+    session.expireTimer = setTimeout(() => { expireSession(session); }, SESSION_MS);
+  }
 
   page.on('framenavigated', (frame) => {
     if (frame !== page.mainFrame()) return;
@@ -171,7 +183,7 @@ async function admit(token, ws, meta = {}) {
   const startUrl = (saved && saved.urls && saved.urls[0]) || 'https://example.com/';
   await page.goto(startUrl, { waitUntil: 'domcontentloaded', timeout: 30_000 }).catch(() => {});
   await startScreencast(session);
-  send(ws, { type: 'admitted', resumed: Boolean(saved), url: page.url() });
+  send(ws, { type: 'admitted', resumed: Boolean(saved), url: page.url(), expiresAt: session.expiresAt || null, sessionMinutes: SESSION_MINUTES });
   sendHistory(session);
   return session;
 }
@@ -206,6 +218,17 @@ async function startScreencast(session) {
   });
 }
 
+// 固定利用時間の終了: 状態を保存して本人に通知し、枠を次に回す
+async function expireSession(session) {
+  if (!session.context || sessions.get(session.token) !== session) return;
+  send(session.ws, {
+    type: 'expired',
+    message: `利用時間 (${SESSION_MINUTES}分) が終わりました。状態は保存されています。再接続すると順番待ちから再開できます。`,
+  });
+  await saveAndClose(session, 'timeup');
+  await promoteQueue();
+}
+
 async function saveAndClose(session, reason) {
   try {
     const storageState = await session.context.storageState().catch(() => null);
@@ -214,6 +237,8 @@ async function saveAndClose(session, reason) {
   } catch { /* ignore */ }
   if (session.graceTimer) { clearTimeout(session.graceTimer); session.graceTimer = null; }
   if (session.ackTimer) { clearTimeout(session.ackTimer); session.ackTimer = null; }
+  if (session.expireTimer) { clearTimeout(session.expireTimer); session.expireTimer = null; }
+  if (session.warnTimer) { clearTimeout(session.warnTimer); session.warnTimer = null; }
   try { await session.context.close(); } catch { /* ignore */ }
   session.context = null; session.page = null; session.cdp = null;
   sessions.delete(session.token);
@@ -312,6 +337,7 @@ app.get('/api/status', (req, res) => {
     jst: jstNow().toISOString(), jstHour: jstHour(),
     active: activeCount(), max: MAX_CONTEXTS, queued: queue.length,
     authRequired: Boolean(ACCESS_CODE), adminEnabled: Boolean(ADMIN_KEY),
+    sessionMinutes: SESSION_MINUTES,
   });
 });
 
@@ -469,11 +495,17 @@ wss.on('connection', async (ws, req) => {
   const existing = sessions.get(token);
   if (existing && existing.context) {
     if (existing.graceTimer) { clearTimeout(existing.graceTimer); existing.graceTimer = null; }
-    existing.ws = ws; existing.ip = ip; if (label) existing.label = label; if (isAdminUser) existing.admin = true;
+    existing.ws = ws; existing.ip = ip; if (label) existing.label = label;
+    if (isAdminUser && !existing.admin) { // 管理者化したら時間制限を解除
+      existing.admin = true;
+      if (existing.expireTimer) { clearTimeout(existing.expireTimer); existing.expireTimer = null; }
+      if (existing.warnTimer) { clearTimeout(existing.warnTimer); existing.warnTimer = null; }
+      existing.expiresAt = 0;
+    }
     touch(existing);
     bindInput(ws, existing);
     try { await startScreencast(existing); } catch { /* ignore */ }
-    send(ws, { type: 'admitted', resumed: true, url: existing.page ? existing.page.url() : '' });
+    send(ws, { type: 'admitted', resumed: true, url: existing.page ? existing.page.url() : '', expiresAt: existing.expiresAt || null, sessionMinutes: SESSION_MINUTES });
     sendHistory(existing);
     return;
   }
