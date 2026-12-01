@@ -1,6 +1,6 @@
 # Playwright 公式イメージには Chromium と依存ライブラリが同梱されている
 # バージョンは package.json の playwright と揃えること
-FROM mcr.microsoft.com/playwright:v1.49.0-jammy
+FROM mcr.microsoft.com/playwright:v1.65.1-jammy
 
 WORKDIR /app
 ENV NODE_ENV=production

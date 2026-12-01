@@ -1,1 +1,19 @@
-{"dependencies":{"express":"^4.21.2","playwright":"^1.49.0","ws":"^8.18.0"},"description":"共有Chromium + 端末ごと独立コンテキストのリモートブラウザ試作 (同時3台 + FIFO順番待ち)","engines":{"node":">=18"},"main":"server.js","name":"remote-browser","private":true,"scripts":{"start":"node server.js","test:smoke":"node test/smoke.js"},"version":"0.1.0"}
+{
+  "dependencies": {
+    "express": "^4.21.2",
+    "playwright": "1.65.1",
+    "ws": "^8.18.0"
+  },
+  "description": "共有Chromium + 端末ごと独立コンテキストのリモートブラウザ試作 (同時3台 + FIFO順番待ち)",
+  "engines": {
+    "node": ">=18"
+  },
+  "main": "server.js",
+  "name": "remote-browser",
+  "private": true,
+  "scripts": {
+    "start": "node server.js",
+    "test:smoke": "node test/smoke.js"
+  },
+  "version": "0.1.0"
+}
