@@ -568,7 +568,7 @@ function bindInput(ws, session) {
           if (!u) break;
           if (!/^https?:\/\//i.test(u)) {
             u = /[.][a-z]{2,}/i.test(u) ? 'https://' + u
-              : 'https://www.google.com/search?q=' + encodeURIComponent(u);
+              : 'https://html.duckduckgo.com/html/?q=' + encodeURIComponent(u); // Google検索はデータセンターIPでreCAPTCHAに引っかかるため DuckDuckGo に変更
           }
           await page.goto(u, { waitUntil: 'domcontentloaded', timeout: 30_000 }).catch(() => {});
           const title = await page.title().catch(() => '');
